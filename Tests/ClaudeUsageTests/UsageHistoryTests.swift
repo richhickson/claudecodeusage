@@ -59,19 +59,23 @@ final class UsageHistoryTests: XCTestCase {
 
     @MainActor
     func testWeeklyPeaksNeedsTwoFullPastWeeks() {
-        let now = Date()
-        func snap(daysAgo: Double, weekly: Double) -> UsageSnapshot {
-            UsageSnapshot(ts: now.addingTimeInterval(-daysAgo * 86_400), session: 0, weekly: weekly, model: nil)
+        // Anchor timestamps to calendar week starts: fixed "days ago" offsets
+        // straddled week boundaries on some weekdays depending on the locale's
+        // first day of the week (flagged in PR #18)
+        let thisWeek = Calendar.current.dateInterval(of: .weekOfYear, for: Date())!.start
+        func snap(weeksBack: Int, hour: Double, weekly: Double) -> UsageSnapshot {
+            UsageSnapshot(ts: thisWeek.addingTimeInterval(-Double(weeksBack) * 7 * 86_400 + hour * 3600),
+                          session: 0, weekly: weekly, model: nil)
         }
         // Only this week: no summary
-        let thin = UsageHistoryStore(seed: [account: [snap(daysAgo: 0.5, weekly: 40)]])
+        let thin = UsageHistoryStore(seed: [account: [snap(weeksBack: 0, hour: 2, weekly: 40)]])
         XCTAssertNil(thin.weeklyPeaks(account: account))
 
         // Two past weeks peaking at 60 and 80: average 70
         let store = UsageHistoryStore(seed: [account: [
-            snap(daysAgo: 8, weekly: 60), snap(daysAgo: 9, weekly: 20),
-            snap(daysAgo: 15, weekly: 80), snap(daysAgo: 16, weekly: 10),
-            snap(daysAgo: 0.5, weekly: 40),
+            snap(weeksBack: 1, hour: 2, weekly: 60), snap(weeksBack: 1, hour: 26, weekly: 20),
+            snap(weeksBack: 2, hour: 2, weekly: 80), snap(weeksBack: 2, hour: 26, weekly: 10),
+            snap(weeksBack: 0, hour: 2, weekly: 40),
         ]])
         let text = store.weeklyPeaks(account: account)
         XCTAssertNotNil(text)
