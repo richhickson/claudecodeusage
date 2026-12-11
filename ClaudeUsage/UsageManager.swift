@@ -2,6 +2,7 @@ import Foundation
 import Security
 import CommonCrypto
 @preconcurrency import UserNotifications
+import WidgetKit
 import CryptoKit
 
 struct ModelLimit {
@@ -221,6 +222,38 @@ enum ClaudeDesktopCredentials {
         }
         guard status == kCCSuccess else { return nil }
         return out.prefix(outLength)
+    }
+}
+
+/// Snapshot of the selected account's usage, written to the shared app group
+/// for the desktop widget (fields mirrored in ClaudeUsageWidget.swift)
+struct WidgetSnapshot: Codable {
+    let account: String
+    let sessionPercentage: Int?
+    let weeklyPercentage: Int
+    let modelName: String?
+    let modelPercentage: Int?
+    let lastUpdated: Date
+}
+
+enum WidgetUsageStore {
+    static let appGroupIdentifier = "DFL38M27U3.com.helpfully.ClaudeUsage"
+    static let snapshotKey = "latestUsageSnapshot"
+
+    static func save(account: String, usage: UsageData) {
+        let topModel = usage.modelLimits.max { $0.utilization < $1.utilization }
+        let snapshot = WidgetSnapshot(
+            account: account,
+            sessionPercentage: usage.hasSessionLimit ? usage.sessionPercentage : nil,
+            weeklyPercentage: usage.weeklyPercentage,
+            modelName: topModel?.name,
+            modelPercentage: topModel.map(\.percentage),
+            lastUpdated: Date()
+        )
+        guard let defaults = UserDefaults(suiteName: appGroupIdentifier),
+              let data = try? JSONEncoder().encode(snapshot) else { return }
+        defaults.set(data, forKey: snapshotKey)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 }
 
@@ -720,6 +753,9 @@ class UsageManager: ObservableObject {
         let selected = profiles.first { $0.service == selectedProfileService }
         usage = selected?.usage
         error = selected?.error ?? (profiles.isEmpty ? KeychainError.notLoggedIn.localizedDescription : nil)
+        if let selected, let usage = selected.usage {
+            WidgetUsageStore.save(account: selected.label, usage: usage)
+        }
     }
 
     /// A successful MCP-only read ends retries without creating an error profile.

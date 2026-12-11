@@ -24,6 +24,10 @@ Built by [@richhickson](https://x.com/richhickson)
 - 🔄 **Auto-refresh** every 5 minutes, with retry on network/keychain hiccups and refresh on wake from sleep
 - 👥 **Multiple accounts** - every Claude Code login on the machine (one per `CLAUDE_CONFIG_DIR`) appears in an account dropdown, labelled by full account email; the menu-bar percentage and colour follow the selected account
 - 📈 **History window** - daily peak usage charted over 7/30/90/365 days per account, with sparklines and a burn-rate forecast in the popover; history is stored locally for up to 400 days and never leaves your machine
+- 🚨 **Threshold alerts** - a notification at 80% and 95% of any limit (once per reset window, per account), and another when a limit that was running hot resets; toggle in settings
+- 🖥️ **Desktop widget** - add the Claude Usage widget to your desktop or Notification Center for an always-visible view of your limits
+- 💯 **Accurate at 100%** - when a limit is fully used the API rate-limits its own usage endpoint; the app now reads the rate-limit headers so you still see real percentages and reset times instead of an error
+- 🖱️ **Claude Desktop logins** (opt-in) - if you use Claude Desktop without the CLI, the app can read Desktop's own login to show your usage (asks Keychain permission once)
 
 ### Session alerts (opt-in)
 - 🔔 **Menu bar bell** naming the project that's waiting for your permission or input (a count when several are)
