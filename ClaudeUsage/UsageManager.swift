@@ -1,5 +1,7 @@
 import Foundation
 import Security
+import CommonCrypto
+@preconcurrency import UserNotifications
 import CryptoKit
 
 struct ModelLimit {
@@ -61,6 +63,250 @@ enum ClaudeCredentialParser {
             throw KeychainError.missingOAuthToken(availableKeys: "claudeAiOauth")
         }
         return token
+    }
+}
+
+/// Claude Desktop keeps its own login, separate from Claude Code's Keychain
+/// entries: an OAuth token cache in its config.json, encrypted with Electron
+/// safeStorage ("v10" + AES-128-CBC, key derived from the "Claude Safe
+/// Storage" Keychain password). Desktop keeps those tokens fresh while it
+/// runs, so for people who mostly use Desktop it is the login that works.
+/// Opt-in (off by default): reading it asks Keychain permission once.
+/// Adapted from the telno fork, with thanks.
+@MainActor
+enum ClaudeDesktopCredentials {
+    /// Pseudo Keychain service used as the profile id for the Desktop login
+    static let profileService = "Claude Desktop"
+
+    static let enabledKey = "desktopCredentialsEnabled"
+    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: enabledKey) }
+
+    static var configURL: URL {
+        ClaudeConfigManager.homeDir
+            .appendingPathComponent("Library/Application Support/Claude/config.json")
+    }
+
+    /// Desktop is installed and has signed in at least once
+    static var isPresent: Bool {
+        guard let json = readConfig() else { return false }
+        return json["oauth:tokenCacheV2"] is String || json["oauth:tokenCache"] is String
+    }
+
+    private static func readConfig() -> [String: Any]? {
+        guard let data = try? Data(contentsOf: configURL) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    /// Derived safeStorage key, kept for the run so the Keychain is read once
+    nonisolated(unsafe) private static var cachedKey: Data?
+
+    /// OAuth access tokens from Desktop's cache, newest-expiring first. Field
+    /// names inside the cache aren't documented, so tokens are found by their
+    /// `sk-ant-oat` prefix wherever they sit.
+    static func accessTokens() throws -> [String] {
+        guard let json = readConfig() else { throw KeychainError.notLoggedIn }
+        let blobs = ["oauth:tokenCacheV2", "oauth:tokenCache"].compactMap { json[$0] as? String }
+        guard !blobs.isEmpty else { throw KeychainError.notLoggedIn }
+
+        let key = try safeStorageKey()
+        var found: [(token: String, expires: Double)] = []
+        for blob in blobs {
+            guard let raw = Data(base64Encoded: blob),
+                  let plain = decrypt(raw, key: key),
+                  let decoded = try? JSONSerialization.jsonObject(with: plain, options: [.fragmentsAllowed]) else { continue }
+            collectTokens(decoded, expires: 0, into: &found)
+        }
+        var seen = Set<String>()
+        let tokens = found.sorted { $0.expires > $1.expires }
+            .map(\.token)
+            .filter { seen.insert($0).inserted }
+        guard !tokens.isEmpty else { throw KeychainError.notLoggedIn }
+        return tokens
+    }
+
+    /// Walks the decrypted cache; an object's expiry field (if any) is attached
+    /// to the tokens found inside it, so the freshest can be tried first.
+    static func collectTokens(_ node: Any, expires: Double, into found: inout [(token: String, expires: Double)]) {
+        switch node {
+        case let dict as [String: Any]:
+            var exp = expires
+            for (k, v) in dict where k.lowercased().contains("expire") {
+                if let n = (v as? NSNumber)?.doubleValue { exp = n }
+            }
+            for value in dict.values { collectTokens(value, expires: exp, into: &found) }
+        case let array as [Any]:
+            for value in array { collectTokens(value, expires: expires, into: &found) }
+        case let string as String where string.hasPrefix("sk-ant-oat"):
+            found.append((string, expires))
+        case let string as String where string.hasPrefix("{") || string.hasPrefix("["):
+            // Nested JSON-in-a-string
+            if let data = string.data(using: .utf8),
+               let inner = try? JSONSerialization.jsonObject(with: data) {
+                collectTokens(inner, expires: expires, into: &found)
+            }
+        default:
+            break
+        }
+    }
+
+    /// Reads the "Claude Safe Storage" password with the security CLI. The
+    /// first time, macOS asks whether `security` may read it; if the user
+    /// declines, Desktop lookup is switched off so the prompt doesn't repeat.
+    private static func safeStorageKey() throws -> Data {
+        if let cachedKey { return cachedKey }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        process.arguments = ["find-generic-password", "-s", "Claude Safe Storage", "-w"]
+        let pipe = Pipe()
+        let errorPipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = errorPipe
+        do {
+            try process.run()
+        } catch {
+            throw KeychainError.unexpectedError(status: -1)
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        let errorString = String(data: errorPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0,
+              let password = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+              !password.isEmpty else {
+            if errorString.localizedCaseInsensitiveContains("cancel") {
+                UserDefaults.standard.set(false, forKey: enabledKey)
+                throw KeychainError.accessDenied
+            }
+            if errorString.contains("could not be found") { throw KeychainError.notLoggedIn }
+            throw KeychainError.securityCommandFailed(errorString.isEmpty ? "Exit code \(process.terminationStatus)" : errorString)
+        }
+
+        // Chromium/Electron on macOS: PBKDF2-SHA1, salt "saltysalt", 1003 rounds, 16-byte key
+        var key = Data(count: kCCKeySizeAES128)
+        let saltBytes = Array("saltysalt".utf8)
+        let status = key.withUnsafeMutableBytes { keyPtr in
+            CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2),
+                                 password, password.utf8.count,
+                                 saltBytes, saltBytes.count,
+                                 CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA1), 1003,
+                                 keyPtr.bindMemory(to: UInt8.self).baseAddress, kCCKeySizeAES128)
+        }
+        guard status == kCCSuccess else { throw KeychainError.invalidData }
+        cachedKey = key
+        return key
+    }
+
+    /// "v10" + AES-128-CBC (PKCS7) with an IV of 16 spaces
+    static func decrypt(_ blob: Data, key: Data) -> Data? {
+        guard blob.count > 3, blob.prefix(3) == Data("v10".utf8) else { return nil }
+        let cipher = blob.dropFirst(3)
+        let iv = Data(repeating: 0x20, count: kCCBlockSizeAES128)
+        var out = Data(count: cipher.count + kCCBlockSizeAES128)
+        var outLength = 0
+        let outCapacity = out.count
+        let status = out.withUnsafeMutableBytes { outPtr in
+            cipher.withUnsafeBytes { inPtr in
+                key.withUnsafeBytes { keyPtr in
+                    iv.withUnsafeBytes { ivPtr in
+                        CCCrypt(CCOperation(kCCDecrypt), CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                keyPtr.baseAddress, key.count, ivPtr.baseAddress,
+                                inPtr.baseAddress, cipher.count,
+                                outPtr.baseAddress, outCapacity, &outLength)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return out.prefix(outLength)
+    }
+}
+
+/// Threshold alerts: notify at 80% and 95% of any limit, once per reset
+/// window per account, and again when a limit that was running hot resets.
+/// On by default; toggle in settings. (Concept also in the telno fork.)
+@MainActor
+final class UsageAlerts {
+    static let shared = UsageAlerts()
+    static let enabledKey = "thresholdAlertsEnabled"
+    static var isEnabled: Bool {
+        let defaults = UserDefaults.standard
+        guard defaults.object(forKey: enabledKey) != nil else { return true }
+        return defaults.bool(forKey: enabledKey)
+    }
+
+    let thresholds: [Double] = [80, 95]
+    private static let firedKey = "thresholdAlertsFired"
+
+    /// "account|kind" → marks for the current reset window:
+    /// "window" (reset epoch), "peak", "t80"/"t95" (1 when sent)
+    private var fired: [String: [String: Double]]
+    /// Test seam: notifications collected here instead of being posted
+    var testSink: (((title: String, body: String)) -> Void)?
+
+    private init() {
+        fired = (UserDefaults.standard.dictionary(forKey: Self.firedKey) as? [String: [String: Double]]) ?? [:]
+    }
+
+    init(testing: Bool) { fired = [:] }
+
+    func evaluate(account: String, usage: UsageData) {
+        guard Self.isEnabled || testSink != nil else { return }
+        if usage.hasSessionLimit {
+            check(account: account, kind: "Session", value: usage.sessionUtilization, resetsAt: usage.sessionResetsAt)
+        }
+        check(account: account, kind: "Weekly", value: usage.weeklyUtilization, resetsAt: usage.weeklyResetsAt)
+        for limit in usage.modelLimits {
+            check(account: account, kind: limit.name, value: limit.utilization, resetsAt: limit.resetsAt)
+        }
+    }
+
+    private func check(account: String, kind: String, value: Double, resetsAt: Date?) {
+        let key = "\(account)|\(kind)"
+        var marks = fired[key] ?? [:]
+        let window = resetsAt?.timeIntervalSince1970 ?? 0
+
+        // A new reset window began: tell the user if the limit was running hot
+        if let previous = marks["window"], previous != window {
+            if (marks["peak"] ?? 0) >= thresholds[0] {
+                notify(title: "\(kind) limit reset", body: "\(account) is back to \(Int(value))%.")
+            }
+            marks = [:]
+        }
+        marks["window"] = window
+        marks["peak"] = max(marks["peak"] ?? 0, value)
+
+        for threshold in thresholds where value >= threshold && marks["t\(Int(threshold))"] == nil {
+            marks["t\(Int(threshold))"] = 1
+            var body = "\(account) has used \(Int(value))% of its \(kind.lowercased()) limit."
+            if let resetsAt {
+                body += " Resets \(resetsAt.formatted(.relative(presentation: .named)))."
+            }
+            notify(title: "\(kind) limit at \(Int(value))%", body: body)
+        }
+
+        fired[key] = marks
+        if testSink == nil {
+            UserDefaults.standard.set(fired, forKey: Self.firedKey)
+        }
+    }
+
+    private func notify(title: String, body: String) {
+        if let testSink {
+            testSink((title, body))
+            return
+        }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
     }
 }
 
@@ -380,9 +626,49 @@ class UsageManager: ObservableObject {
                 UsageHistoryStore.shared.adoptItemHistory(service: service, account: email)
                 if let fetched = profile.usage, recorded.insert(email).inserted {
                     UsageHistoryStore.shared.record(account: email, usage: fetched)
+                    UsageAlerts.shared.evaluate(account: email, usage: fetched)
                 }
             }
             newProfiles.append(profile)
+        }
+
+        // Claude Desktop's own login (opt-in): shown only when it belongs to
+        // an account no Keychain item already covers
+        if ClaudeDesktopCredentials.isEnabled, ClaudeDesktopCredentials.isPresent {
+            let service = ClaudeDesktopCredentials.profileService
+            var profile = ClaudeProfile(service: service, label: "Claude Desktop")
+            do {
+                // The cache holds several tokens; try the freshest few
+                for token in try ClaudeDesktopCredentials.accessTokens().prefix(3) {
+                    guard let fetched = try? await fetchUsageWithRetry(token: token, retriesRemaining: 1) else { continue }
+                    profile.usage = fetched
+                    profile.email = accountNames.email(service: service, token: token)
+                    if profile.email == nil, let email = await fetchProfileEmail(token: token) {
+                        accountNames.remember(service: service, token: token, email: email)
+                        profile.email = email
+                    }
+                    break
+                }
+                if profile.usage == nil {
+                    profile.error = "Claude Desktop login didn't work. Open Claude Desktop to refresh it."
+                }
+            } catch let keychainError as KeychainError {
+                profile.error = keychainError.localizedDescription
+            } catch {
+                profile.error = error.localizedDescription
+            }
+            let alreadyCovered = profile.email.map { email in newProfiles.contains { $0.email == email } } ?? false
+            if !alreadyCovered {
+                if let email = profile.email {
+                    profile.label = "\(email) (Desktop)"
+                    UsageHistoryStore.shared.adoptItemHistory(service: service, account: email)
+                    if let fetched = profile.usage, recorded.insert(email).inserted {
+                        UsageHistoryStore.shared.record(account: email, usage: fetched)
+                        UsageAlerts.shared.evaluate(account: email, usage: fetched)
+                    }
+                }
+                newProfiles.append(profile)
+            }
         }
 
         profiles = newProfiles
@@ -561,6 +847,14 @@ class UsageManager: ObservableObject {
         }
 
         guard httpResponse.statusCode == 200 else {
+            // At 100% utilization the API answers 429, but its rate-limit
+            // headers still carry utilization and reset times — show those
+            // instead of an error at the exact moment they matter most.
+            // (Insight from the owenjohnson/claudemonitor fork, with thanks.)
+            if httpResponse.statusCode == 429,
+               let fromHeaders = Self.usageFromRateLimitHeaders(httpResponse) {
+                return fromHeaders
+            }
             throw UsageError.apiError(statusCode: httpResponse.statusCode)
         }
 
@@ -569,6 +863,33 @@ class UsageManager: ObservableObject {
         }
 
         return Self.parseUsage(json)
+    }
+
+    /// UsageData from `anthropic-ratelimit-unified-*` response headers
+    /// (0–1 fractions and epoch reset times), or nil when they are absent
+    nonisolated static func usageFromRateLimitHeaders(_ response: HTTPURLResponse) -> UsageData? {
+        func percent(_ name: String) -> Double? {
+            response.value(forHTTPHeaderField: name).flatMap(Double.init).map { $0 * 100 }
+        }
+        func epoch(_ name: String) -> Date? {
+            response.value(forHTTPHeaderField: name).flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
+        }
+        let session = percent("anthropic-ratelimit-unified-5h-utilization")
+        let weekly = percent("anthropic-ratelimit-unified-7d-utilization")
+        guard session != nil || weekly != nil else { return nil }
+        return UsageData(
+            hasSessionLimit: session != nil,
+            sessionUtilization: session ?? 0,
+            sessionResetsAt: epoch("anthropic-ratelimit-unified-5h-reset"),
+            weeklyUtilization: weekly ?? 0,
+            weeklyResetsAt: epoch("anthropic-ratelimit-unified-7d-reset"),
+            sonnetUtilization: percent("anthropic-ratelimit-unified-7d_sonnet-utilization"),
+            sonnetResetsAt: epoch("anthropic-ratelimit-unified-7d_sonnet-reset"),
+            modelLimits: [],
+            extraUsageEnabled: false,
+            extraUsageMonthlyLimit: nil,
+            extraUsageUsedCredits: nil
+        )
     }
 
     /// Parse the /api/oauth/usage response. A missing `five_hour` means the

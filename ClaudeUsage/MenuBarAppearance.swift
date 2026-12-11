@@ -21,6 +21,7 @@ enum MenuBarMetric: String, CaseIterable, Identifiable {
     case weekly
     case model
     case spend
+    case reset
     case iconOnly
 
     var id: String { rawValue }
@@ -31,6 +32,7 @@ enum MenuBarMetric: String, CaseIterable, Identifiable {
         case .weekly: return "Weekly %"
         case .model: return "Model %"
         case .spend: return "Spend"
+        case .reset: return "Time to reset"
         case .iconOnly: return "Icon only"
         }
     }

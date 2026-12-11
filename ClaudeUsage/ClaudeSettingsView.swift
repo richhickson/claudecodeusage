@@ -147,6 +147,7 @@ struct ClaudeSettingsView: View {
             Form {
                 menuBarSection
                 sessionAlertsSection
+                usageAlertsSection
                 statusAlertsSection
                 retentionSection
                 claudeMdSection
@@ -261,6 +262,24 @@ struct ClaudeSettingsView: View {
             }
         }
         .font(.callout)
+    }
+
+    // MARK: - Usage alerts
+
+    @AppStorage(UsageAlerts.enabledKey) private var thresholdAlertsEnabled = true
+    @AppStorage(ClaudeDesktopCredentials.enabledKey) private var desktopLoginEnabled = false
+
+    private var usageAlertsSection: some View {
+        Section {
+            Toggle("Alert at 80% and 95% of any limit", isOn: $thresholdAlertsEnabled)
+            Toggle("Include Claude Desktop's login", isOn: $desktopLoginEnabled)
+        } header: {
+            Text("Usage")
+        } footer: {
+            Text("Threshold alerts fire once per reset window per account, with a notice when a limit that was running hot resets. The Claude Desktop option reads Desktop's own login (macOS will ask for Keychain access once) — useful if you use Desktop without the Claude Code CLI.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+        }
     }
 
     // MARK: - Claude status

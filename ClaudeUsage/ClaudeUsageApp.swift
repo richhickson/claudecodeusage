@@ -232,9 +232,26 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
                 return String(format: "$%.2f", used / 100)
             }
             return "$0"
+        case .reset:
+            // Session reset countdown; weekly for accounts with no session
+            // limit (idea from the nikolay-nikulin fork)
+            let date = usage.hasSessionLimit ? usage.sessionResetsAt : usage.weeklyResetsAt
+            guard let date else { return "" }
+            return Self.compactCountdown(to: date)
         case .iconOnly:
             return ""
         }
+    }
+
+    /// "9m", "2h14m", "3d4h" — compact enough for the menu bar
+    static func compactCountdown(to date: Date) -> String {
+        let seconds = max(0, date.timeIntervalSinceNow)
+        let minutes = Int(seconds / 60)
+        if minutes < 60 { return "\(minutes)m" }
+        let hours = minutes / 60
+        if hours < 24 { return "\(hours)h\(minutes % 60 == 0 ? "" : "\(minutes % 60)m")" }
+        let days = hours / 24
+        return "\(days)d\(hours % 24 == 0 ? "" : "\(hours % 24)h")"
     }
 
     private func tintColor(_ maxUtil: Double) -> NSColor {
