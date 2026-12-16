@@ -625,6 +625,25 @@ class UsageManager: ObservableObject {
         return "🟢"
     }
 
+    /// Folds the Desktop login into the Keychain profiles. An account already
+    /// shown with a working reading drops the Desktop duplicate; an account
+    /// whose Keychain login failed (eg an expired CLI token) is healed with
+    /// Desktop's reading, so the row works as long as either login does;
+    /// an account no Keychain item covers is appended as its own profile.
+    nonisolated static func foldDesktopProfile(_ desktop: ClaudeProfile, into profiles: [ClaudeProfile]) -> (profiles: [ClaudeProfile], usedDesktopReading: Bool) {
+        var out = profiles
+        if let email = desktop.email, let idx = out.firstIndex(where: { $0.email == email }) {
+            guard out[idx].usage == nil, let fetched = desktop.usage else { return (out, false) }
+            out[idx].usage = fetched
+            out[idx].error = nil
+            return (out, true)
+        }
+        var appended = desktop
+        if let email = desktop.email { appended.label = "\(email) (Desktop)" }
+        out.append(appended)
+        return (out, appended.usage != nil)
+    }
+
     func refresh() async {
         isLoading = true
         defer { isLoading = false }
@@ -690,17 +709,14 @@ class UsageManager: ObservableObject {
             } catch {
                 profile.error = error.localizedDescription
             }
-            let alreadyCovered = profile.email.map { email in newProfiles.contains { $0.email == email } } ?? false
-            if !alreadyCovered {
-                if let email = profile.email {
-                    profile.label = "\(email) (Desktop)"
-                    UsageHistoryStore.shared.adoptItemHistory(service: service, account: email)
-                    if let fetched = profile.usage, recorded.insert(email).inserted {
-                        UsageHistoryStore.shared.record(account: email, usage: fetched)
-                        UsageAlerts.shared.evaluate(account: email, usage: fetched)
-                    }
+            let fold = Self.foldDesktopProfile(profile, into: newProfiles)
+            newProfiles = fold.profiles
+            if fold.usedDesktopReading, let email = profile.email, let fetched = profile.usage {
+                UsageHistoryStore.shared.adoptItemHistory(service: service, account: email)
+                if recorded.insert(email).inserted {
+                    UsageHistoryStore.shared.record(account: email, usage: fetched)
+                    UsageAlerts.shared.evaluate(account: email, usage: fetched)
                 }
-                newProfiles.append(profile)
             }
         }
 
