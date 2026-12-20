@@ -35,3 +35,16 @@ final class ClaudeCredentialParserTests: XCTestCase {
         }
     }
 }
+
+final class CredentialServiceFilterTests: XCTestCase {
+    func testAcceptsLoginEntries() {
+        XCTAssertTrue(UsageManager.isCredentialService("Claude Code-credentials"))
+        XCTAssertTrue(UsageManager.isCredentialService("Claude Code-credentials-deadbeef"))
+    }
+
+    func testRejectsOverflowChunksAndUnrelatedEntries() {
+        XCTAssertFalse(UsageManager.isCredentialService("Claude Code-credentials-overflow-a"))
+        XCTAssertFalse(UsageManager.isCredentialService("Claude Code-credentials-deadbeef-overflow-b"))
+        XCTAssertFalse(UsageManager.isCredentialService("Claude Code-write-check"))
+    }
+}

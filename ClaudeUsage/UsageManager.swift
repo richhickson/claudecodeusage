@@ -820,8 +820,10 @@ class UsageManager: ObservableObject {
                 for line in out.split(separator: "\n") {
                     guard let eq = line.range(of: "=\"") else { continue }
                     let name = String(line[eq.upperBound...].dropLast())
-                    // "Claude Code-credentials" or "Claude Code-credentials-<8hex>"
-                    if name.contains("-credentials") { found.insert(name) }
+                    // "Claude Code-credentials" or "Claude Code-credentials-<8hex>".
+                    // Newer Claude Code splits large blobs into continuation
+                    // items ("…-credentials-overflow-a"): raw chunks, not logins.
+                    if Self.isCredentialService(name) { found.insert(name) }
                 }
             }
         } catch {}
@@ -835,6 +837,12 @@ class UsageManager: ObservableObject {
         ordered.append(contentsOf: found.sorted())
         // Scan found nothing (dump unavailable?) — static list keeps the old path
         return ordered.isEmpty ? preferred : ordered
+    }
+
+    /// True for Keychain services that hold a login: the default entry or a
+    /// config dir's hex-suffixed one, never an "-overflow-…" continuation chunk
+    nonisolated static func isCredentialService(_ name: String) -> Bool {
+        name.contains("-credentials") && !name.contains("-overflow")
     }
 
     private static func fallbackLabel(_ service: String) -> String {
