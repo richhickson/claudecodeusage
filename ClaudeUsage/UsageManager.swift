@@ -341,6 +341,103 @@ final class UsageAlerts {
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
     }
+
+    // Shared by the other nudges below, same testability seam
+    func post(title: String, body: String) { notify(title: title, body: body) }
+}
+
+/// Daily check of the installed Claude Code CLI against npm's latest.
+/// Shows a popover row whenever a newer version exists; notifies at most
+/// once a week so frequent CLI releases never get noisy.
+@MainActor
+final class CliUpdateCheck: ObservableObject {
+    static let shared = CliUpdateCheck()
+    /// npm's latest version, set only when newer than the installed CLI
+    @Published var latestVersion: String?
+
+    private static let lastCheckKey = "cliUpdateLastCheckAt"
+    private static let lastNotifyKey = "cliUpdateLastNotifyAt"
+
+    func checkIfDue() async {
+        guard let installed = UsageManager.installedCliVersion else { return }
+        let defaults = UserDefaults.standard
+        let now = Date().timeIntervalSince1970
+        guard now - defaults.double(forKey: Self.lastCheckKey) > 22 * 3600 else { return }
+        defaults.set(now, forKey: Self.lastCheckKey)
+
+        guard let url = URL(string: "https://registry.npmjs.org/@anthropic-ai/claude-code/latest"),
+              let (data, response) = try? await URLSession.shared.data(from: url),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let latest = json["version"] as? String else { return }
+
+        guard Self.isNewer(latest, than: installed) else {
+            latestVersion = nil
+            return
+        }
+        latestVersion = latest
+        if UsageAlerts.isEnabled, now - defaults.double(forKey: Self.lastNotifyKey) > 7 * 86400 {
+            defaults.set(now, forKey: Self.lastNotifyKey)
+            UsageAlerts.shared.post(title: "Claude Code \(latest) available",
+                                    body: "You have \(installed). Update: npm install -g @anthropic-ai/claude-code")
+        }
+    }
+
+    /// Numeric dotted-component compare: "2.1.70" newer than "2.1.69"
+    nonisolated static func isNewer(_ candidate: String, than installed: String) -> Bool {
+        let a = candidate.split(separator: ".").map { Int($0) ?? 0 }
+        let b = installed.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(a.count, b.count) {
+            let x = i < a.count ? a[i] : 0
+            let y = i < b.count ? b[i] : 0
+            if x != y { return x > y }
+        }
+        return false
+    }
+}
+
+/// One notification at the start of each ISO week summarising the week
+/// before, per account, from the daily rollups
+@MainActor
+final class WeeklyRecap {
+    static let shared = WeeklyRecap()
+    private static let sentKey = "weeklyRecapSentWeek"
+    /// Test seam: lines collected here instead of being posted
+    var testSink: ((String) -> Void)?
+    private var sentThisRun: String?
+
+    func maybeSend(accounts: [String], store: UsageHistoryStore? = nil, now: Date = Date()) {
+        let store = store ?? UsageHistoryStore.shared
+        guard UsageAlerts.isEnabled || testSink != nil else { return }
+        let week = Self.weekId(now)
+        let alreadySent = testSink != nil ? sentThisRun == week
+                                          : UserDefaults.standard.string(forKey: Self.sentKey) == week
+        guard !alreadySent else { return }
+
+        let lines = accounts.compactMap { account in
+            store.weeklyRecap(account: account, now: now).map { recap in
+                accounts.count > 1 ? "\(account): \(recap)" : recap
+            }
+        }
+        guard !lines.isEmpty else { return }   // no full past week yet; try again next poll
+
+        sentThisRun = week
+        let body = lines.joined(separator: "\n")
+        if let testSink {
+            testSink(body)
+            return
+        }
+        UserDefaults.standard.set(week, forKey: Self.sentKey)
+        UsageAlerts.shared.post(title: "Your Claude week in review", body: body)
+    }
+
+    /// "2026-W53" (ISO week, so Monday starts the week everywhere)
+    nonisolated static func weekId(_ date: Date) -> String {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = TimeZone.current
+        let c = calendar.dateComponents([.yearForWeekOfYear, .weekOfYear], from: date)
+        return String(format: "%04d-W%02d", c.yearForWeekOfYear ?? 0, c.weekOfYear ?? 0)
+    }
 }
 
 /// Account emails resolved for Keychain items. A login can change in place:
@@ -417,7 +514,11 @@ final class UsageHistoryStore {
 
     /// Test seam: in-memory store, never touches the real history file
     init(seed: [String: [UsageSnapshot]]) {
-        data = seed.mapValues { ProfileUsageHistory(snapshots: $0) }
+        data = seed.mapValues { snapshots in
+            var history = ProfileUsageHistory(snapshots: snapshots)
+            history.rollups = Self.rollups(from: snapshots)
+            return history
+        }
         fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("claudeusage-test-history.json")
     }
 
@@ -560,6 +661,26 @@ final class UsageHistoryStore {
         let average = pastPeaks.map(\.value).reduce(0, +) / Double(pastPeaks.count)
         return String(format: "Past %d weeks peaked at %.0f%% avg", pastPeaks.count, average)
     }
+
+    /// "Weekly peaked at 64%, session at 82% last week." from the daily
+    /// rollups of the last full ISO week; nil until that week has data
+    func weeklyRecap(account: String, now: Date = Date()) -> String? {
+        var calendar = Calendar(identifier: .iso8601)
+        calendar.timeZone = TimeZone.current
+        guard let thisWeek = calendar.dateInterval(of: .weekOfYear, for: now),
+              let lastWeekStart = calendar.date(byAdding: .weekOfYear, value: -1, to: thisWeek.start)
+        else { return nil }
+        let rollups = (data[account]?.rollups ?? []).filter { $0.day >= lastWeekStart && $0.day < thisWeek.start }
+        guard !rollups.isEmpty else { return nil }
+
+        let weekly = rollups.map(\.peakWeekly).max() ?? 0
+        let session = rollups.map(\.peakSession).max() ?? 0
+        var text = "Weekly peaked at \(Int(weekly))%, session at \(Int(session))%"
+        if let model = rollups.compactMap(\.peakModel).max(), model > 0 {
+            text += ", model at \(Int(model))%"
+        }
+        return text + " last week."
+    }
 }
 
 @MainActor
@@ -582,8 +703,8 @@ class UsageManager: ObservableObject {
 
     static let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
     static let githubRepo = "richhickson/claudecodeusage"
-    static let claudeCodeVersion: String = {
-        // Detect installed Claude Code version for User-Agent
+    /// Version of the installed claude CLI, nil when the CLI isn't found
+    static let installedCliVersion: String? = {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["claude", "--version"]
@@ -600,8 +721,11 @@ class UsageManager: ObservableObject {
                 if !version.isEmpty { return version }
             }
         } catch {}
-        return "2.1.0"
+        return nil
     }()
+
+    // For the User-Agent; the API wants a plausible claude-code version
+    static let claudeCodeVersion: String = installedCliVersion ?? "2.1.0"
 
     // Configured URLSession with timeouts
     private lazy var urlSession: URLSession = {
@@ -724,6 +848,9 @@ class UsageManager: ObservableObject {
         if selectedProfileService == nil || !newProfiles.contains(where: { $0.service == selectedProfileService }) {
             selectedProfileService = newProfiles.first?.service
         }
+
+        WeeklyRecap.shared.maybeSend(accounts: newProfiles.compactMap(\.email))
+        await CliUpdateCheck.shared.checkIfDue()
         applySelection()
         lastUpdated = Date()
     }

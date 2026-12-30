@@ -121,6 +121,7 @@ struct UsageView: View {
     @ObservedObject var sessionMonitor: SessionMonitor
     @ObservedObject var statusMonitor: StatusMonitor
     @ObservedObject var updateInstaller: UpdateInstaller
+    @ObservedObject private var cliUpdate = CliUpdateCheck.shared
     @Environment(\.openURL) var openURL
     @State private var launchAtLogin: Bool = {
         if #available(macOS 13.0, *) {
@@ -180,6 +181,29 @@ struct UsageView: View {
 
             // Claude service status (from status.claude.com)
             statusRow()
+
+            // Newer Claude Code CLI available (checked daily against npm)
+            if let cliVersion = cliUpdate.latestVersion {
+                Divider()
+                HStack(spacing: 6) {
+                    Image(systemName: "terminal")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text("Claude Code \(cliVersion) available")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    Button("Copy update command") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString("npm install -g @anthropic-ai/claude-code", forType: .string)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.plain)
+                    .foregroundColor(.accentColor)
+                }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+            }
 
             Divider()
 
@@ -347,12 +371,12 @@ struct UsageView: View {
                 Text("Not Signed In")
                     .font(.headline)
 
-                Text("This app uses credentials from Claude Code stored in the macOS Keychain.")
+                Text("This app uses your Claude Code login from the macOS Keychain, or Claude Desktop's login when that's enabled in Settings.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
 
-                Text("Please run `claude` in Terminal and log in first.")
+                Text("Run `claude` in Terminal and log in, or enable \"Include Claude Desktop's login\" in Settings if you use Claude Desktop.")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
                     .multilineTextAlignment(.center)
